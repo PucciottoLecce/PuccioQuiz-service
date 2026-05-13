@@ -657,7 +657,7 @@
           });
           } catch (netErr) {
             throw new Error(
-              'Server non raggiungibile (connessione rifiutata). Avvia il backend nella cartella del progetto: apri un terminale, esegui npm install poi npm start, poi ricarica questa pagina da http://127.0.0.1:3000/test.html (stessa porta del server). Se usi un\\'altra porta nel file .env, imposta <meta name="puccio-api-port" content="LA_TUA_PORTA"> nel head.'
+              'Server non raggiungibile (connessione rifiutata). Avvia il backend nella cartella del progetto: apri un terminale, esegui npm install poi npm start, poi ricarica questa pagina da http://127.0.0.1:3000/test.html (stessa porta del server). Se usi un\'altra porta nel file .env, imposta <meta name="puccio-api-port" content="LA_TUA_PORTA"> nel head.'
             );
           }
           const j = await r.json().catch(function(){ return {}; });
