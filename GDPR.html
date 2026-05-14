@@ -250,6 +250,8 @@
 
     }
 
+
+
     input[type="email"]::placeholder{ color:rgba(255,255,255,0.35); }
 
 
@@ -360,6 +362,7 @@
 
 
 
+
      Radio input visuals (round) */
 
     .option input[type="radio"]{
@@ -385,6 +388,7 @@
       box-shadow: 0 6px 18px rgba(178,34,34,0.18), inset 0 -4px 10px rgba(0,0,0,0.25);
 
     }
+
 
 
 
@@ -416,7 +420,9 @@
 
 
 
+
     .option input:focus{ outline:none; box-shadow: var(--focus); }
+
 
 
 
@@ -462,6 +468,7 @@
 
 
 
+
     /* Bottom instruction about the wheel */
 
     .wheel-note{
@@ -479,6 +486,7 @@
       font-size:13px;
 
     }
+
 
 
 
@@ -503,6 +511,7 @@
     .result-item{ margin-bottom:10px; display:flex; gap:10px; align-items:flex-start; }
 
     .result-item .dot{ width:8px; height:8px; border-radius:50%; margin-top:6px; flex:0 0 auto; }
+
 
 
 
@@ -607,11 +616,23 @@
             </div>
 
             <div class="submit-wrap" style="justify-content: center; margin-top: 30px;">
-                <button class="submit" onclick="window.history.back();">Torna al sito</button>
+                <button class="submit" id="backToQuizBtn" type="button">Torna al sito</button>
             </div>
 
         </div>
     </div>
+
+    <script>
+      (function(){
+        const btn = document.getElementById('backToQuizBtn');
+        if(!btn) return;
+        btn.addEventListener('click', function(){
+          // window.history.back() può fallire se la pagina è stata aperta in una nuova tab (target="_blank").
+          // Andiamo direttamente alla pagina del quiz.
+          window.location.href = 'test.html';
+        });
+      })();
+    </script>
 
 </body>
 </html>

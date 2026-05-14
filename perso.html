@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <!-- Dove mandare l'utente quando “Vieni all'apertura” esce (fallback se window.close è bloccato). -->
+  <meta name="puccio-exit-url" content="about:blank" />
   <title>PuccioQuiz — Esito</title>
   <style>
     :root{
@@ -94,37 +96,6 @@
     }
     .icon svg{ filter: drop-shadow(0 6px 18px rgba(0,0,0,0.5)); }
 
-    .miss-list{
-      margin-top:12px;
-      display:flex;
-      flex-direction:column;
-      gap:10px;
-    }
-    .miss-item{
-      display:flex;
-      gap:12px;
-      align-items:flex-start;
-      padding:10px;
-      border-radius:10px;
-      background: rgba(255,255,255,0.01);
-      border:1px solid rgba(255,255,255,0.02);
-    }
-    .miss-index{
-      min-width:36px;
-      height:36px;
-      border-radius:8px;
-      background: rgba(255,59,59,0.08);
-      color:var(--accent1);
-      display:flex;
-      align-items:center;
-      justify-content:center;
-      font-weight:800;
-    }
-    .miss-body{ flex:1; }
-    .miss-body .q{ font-weight:700; color:#fff; margin-bottom:6px; }
-    .miss-body .your{ color:#ffb3b3; font-size:13px; }
-    .miss-body .corr{ color:var(--accent2); font-size:13px; margin-top:6px; }
-
     .side{
       padding:18px;
       border-radius:12px;
@@ -189,11 +160,15 @@
 
       <div class="badge">PuccioQuiz</div>
       <h2 id="lose-title">Peccato — non questa volta</h2>
-      <p id="lose-desc" class="lead">Non hai risposto correttamente a tutte le domande richieste per accedere alla ruota della fortuna. Non è prevista una seconda possibilità online, ma ti invitiamo a venire all'apertura del locale per partecipare di persona e scoprire tutte le sorprese.</p>
+      <p id="lose-desc" class="lead">
+        Non hai risposto correttamente a tutte le domande richieste per accedere alla ruota della fortuna.
+        Non è prevista una seconda possibilità online, ma ti invitiamo a venire all'apertura del locale per partecipare di persona e scoprire tutte le sorprese.
+      </p>
 
-      <div class="miss-list" id="missList" aria-live="polite">
-        <!-- elementi inseriti dinamicamente -->
-      </div>
+      <!-- Privacy: niente riepilogo delle risposte su questa pagina -->
+      <p class="lead" style="font-size:14px;margin-top:10px;">
+        Per motivi di correttezza, su questa pagina non è possibile rivedere le risposte del quiz.
+      </p>
     </div>
 
     <aside class="side" aria-labelledby="side-title">
@@ -201,99 +176,104 @@
       <p>Hai perso l'accesso alla ruota online per questa sessione. Ti aspettiamo all'apertura del locale: porta la tua voglia di divertirti e scoprirai gadget, assaggi e altre sorprese.</p>
 
       <div class="actions">
-        <button class="btn secondary" id="reviewBtn" type="button">Rivedi le risposte sbagliate</button>
         <button class="btn ghost" id="shareBtn" type="button">Condividi con un amico</button>
         <a class="btn" id="visitBtn" href="#" role="button">Vieni all'apertura</a>
       </div>
 
       <div class="small-note" id="emailNote">Email registrata: <strong id="userEmail">—</strong></div>
-      <div class="small-note" style="margin-top:10px;">Se vuoi che salviamo la tua partecipazione o ti notifichiamo quando sarai eleggibile, posso aggiungere l'invio sicuro a Supabase o Google Sheets su richiesta.</div>
     </aside>
   </div>
 
   <script>
     (function(){
-      const missListEl = document.getElementById('missList');
       const userEmailEl = document.getElementById('userEmail');
-      const reviewBtn = document.getElementById('reviewBtn');
       const shareBtn = document.getElementById('shareBtn');
       const visitBtn = document.getElementById('visitBtn');
 
-      // Load data from localStorage on page load
-      function loadFromLocalStorage(){
-        const email = localStorage.getItem('puccioQuiz_email') || '';
-        const missedListJson = localStorage.getItem('puccioQuiz_missedList');
-        const missedList = missedListJson ? JSON.parse(missedListJson) : [];
-
-        showLoseScreen(missedList, email);
-
-        // Clear localStorage after loading
-        localStorage.removeItem('puccioQuiz_email');
-        localStorage.removeItem('puccioQuiz_missedList');
-        localStorage.removeItem('puccioQuiz_q10');
+      function getExitUrl() {
+        const meta = document.querySelector('meta[name="puccio-exit-url"]');
+        const u = meta ? (meta.getAttribute('content') || '').trim() : '';
+        return u || 'about:blank';
       }
 
-      // Default actions
-      reviewBtn.addEventListener('click', () => {
-        const first = missListEl.querySelector('.miss-item');
-        if(first) first.scrollIntoView({behavior:'smooth', block:'center'});
-      });
+      function clearSession(){
+        try {
+          localStorage.removeItem('puccioQuiz_email');
+          localStorage.removeItem('puccioQuiz_missedList');
+          localStorage.removeItem('puccioQuiz_q10');
+        } catch (_) {}
+      }
 
-      shareBtn.addEventListener('click', () => {
-        const text = "Sto partecipando a PuccioQuiz! Vieni anche tu all'apertura per provare la ruota della fortuna.";
-        if(navigator.share){
-          navigator.share({ title: 'PuccioQuiz', text }).catch(()=>{/* ignore */});
-        } else {
-          navigator.clipboard?.writeText(text).then(()=> alert('Testo copiato negli appunti. Condividilo con i tuoi amici!'));
+      function tryExitPage() {
+        clearSession();
+        try { window.close(); } catch (_) {}
+        const exitUrl = encodeURIComponent(getExitUrl());
+        window.location.href = `fine.html?exit=${exitUrl}`;
+      }
+
+      function resolveQuizUrl(){
+        // URL assoluto della pagina del quiz (utile per share)
+        try {
+          return new URL('test.html', window.location.href).href;
+        } catch(_) {
+          return 'test.html';
         }
+      }
+
+      async function copyToClipboardFallback(text){
+        // clipboard API può essere bloccata: fallback a prompt
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            alert('Link copiato negli appunti!');
+            return;
+          }
+        } catch (_) {}
+        window.prompt('Copia questo testo per condividerlo:', text);
+      }
+
+      function openWhatsappShare(text){
+        const url = 'https://wa.me/?text=' + encodeURIComponent(text);
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+
+      function loadFromLocalStorage(){
+        const email = (localStorage.getItem('puccioQuiz_email') || '').trim();
+        userEmailEl.textContent = email ? email : '—';
+
+        // Importante: puliamo subito per non lasciare dati di sessione.
+        clearSession();
+      }
+
+      shareBtn.addEventListener('click', async () => {
+        const quizUrl = resolveQuizUrl();
+        const text = "Sto partecipando a PuccioQuiz! Prova anche tu: " + quizUrl;
+
+        // 1) Web Share API (mobile)
+        if (navigator.share) {
+          try {
+            await navigator.share({ title: 'PuccioQuiz', text, url: quizUrl });
+            return;
+          } catch (_) {
+            // se l'utente annulla o fallisce, proviamo i fallback
+          }
+        }
+
+        // 2) WhatsApp share (desktop/mobile)
+        try {
+          openWhatsappShare(text);
+          return;
+        } catch (_) {}
+
+        // 3) Clipboard / prompt
+        await copyToClipboardFallback(text);
       });
 
-      // Visit button: default no date, no external link. Host can set href later.
       visitBtn.addEventListener('click', (e) => {
         e.preventDefault();
-        alert('Ti aspettiamo all\\'apertura del locale — tieni d\\'occhio le comunicazioni ufficiali per i dettagli.');
+        tryExitPage();
       });
 
-      // Exposed function to populate the lose screen
-      window.showLoseScreen = function(missedList = [], email = ''){
-        missListEl.innerHTML = '';
-
-        if(!Array.isArray(missedList) || missedList.length === 0){
-          const info = document.createElement('div');
-          info.className = 'miss-item';
-          info.innerHTML = '<div class="miss-body"><div class="q">Nessuna domanda specificata</div><div class="your">Riprova il quiz per vedere i dettagli (se disponibile).</div></div>';
-          missListEl.appendChild(info);
-        } else {
-          missedList.forEach(item => {
-            const el = document.createElement('div');
-            el.className = 'miss-item';
-            el.innerHTML = `
-              <div class="miss-index">${escapeHtml(item.q)}</div>
-              <div class="miss-body">
-                <div class="q">${escapeHtml(item.title)}</div>
-                <div class="your">La tua risposta: <strong style="color:#ffd6d6">${escapeHtml(item.your || '—')}</strong></div>
-                <div class="corr">Risposta corretta: <strong style="color:var(--accent2)">${escapeHtml(item.correct || '—')}</strong></div>
-              </div>
-            `;
-            missListEl.appendChild(el);
-          });
-        }
-
-        userEmailEl.textContent = email ? email : '—';
-        document.querySelector('.lose-wrap').scrollIntoView({behavior:'smooth', block:'center'});
-      };
-
-      function escapeHtml(str){
-        if(!str && str !== 0) return '';
-        return String(str)
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;')
-          .replace(/'/g, '&#039;');
-      }
-
-      // Load data when page is ready
       if(document.readyState === 'loading'){
         document.addEventListener('DOMContentLoaded', loadFromLocalStorage);
       } else {
