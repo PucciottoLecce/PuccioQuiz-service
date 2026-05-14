@@ -175,8 +175,8 @@ function createStore() {
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
       auth: { persistSession: false },
     });
-    // Allineato allo schema dell'utente: public.participations
-    const TABLE = "participations";
+    // Allineato allo schema dell'utente: public.quiz_entries
+    const TABLE = "quiz_entries";
 
     return {
       mode: "supabase",
