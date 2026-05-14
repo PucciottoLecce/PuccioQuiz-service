@@ -100,15 +100,8 @@
     .promo .p-desc{ color:var(--muted); font-size:14px; }
 
     /* Form layout */
-    form{
-      display:block;
-      width:100%;
-      box-sizing:border-box;
-    }
-
-    .field{
-      margin-bottom:16px;
-    }
+    form{ display:block; width:100%; box-sizing:border-box; }
+    .field{ margin-bottom:16px; }
 
     label.input-label{
       display:block;
@@ -184,7 +177,7 @@
     }
     .option:hover{ transform:translateY(-3px); box-shadow:0 12px 30px rgba(0,0,0,0.45); }
 
-     /*Radio input visuals (round) */
+    /*Radio input visuals (round) */
     .option input[type="radio"]{
       -webkit-appearance:none; appearance:none;
       width:18px; height:18px; border-radius:50%;
@@ -264,6 +257,70 @@
       p.subtitle{ max-width:100%; }
       .promo{ flex-direction:column; gap:8px; }
       .q-index{ min-width:36px; height:36px; font-size:14px; }
+    }
+
+    /* Modal "carino" per messaggi (es. già partecipato) */
+    .modal-overlay{
+      position:fixed;
+      inset:0;
+      background: rgba(0,0,0,0.78);
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      padding:18px;
+      opacity:0;
+      pointer-events:none;
+      transition:opacity .18s ease;
+      z-index:9999;
+    }
+    .modal-overlay.active{ opacity:1; pointer-events:auto; }
+    .modal-content{
+      width:min(520px, 100%);
+      background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.015));
+      border:1px solid rgba(255,255,255,0.06);
+      border-radius:16px;
+      box-shadow: 0 22px 70px rgba(0,0,0,0.75);
+      padding:22px;
+      text-align:center;
+    }
+    .modal-title{
+      margin:0 0 10px 0;
+      font-size:20px;
+      font-weight:900;
+      background: linear-gradient(90deg, #ffd9d9, var(--accent-red), var(--sage));
+      -webkit-background-clip:text;
+      background-clip:text;
+      color:transparent;
+    }
+    .modal-text{
+      margin:0;
+      color:var(--muted);
+      font-size:14px;
+      line-height:1.5;
+    }
+    .modal-actions{
+      margin-top:16px;
+      display:flex;
+      gap:10px;
+      justify-content:center;
+      flex-wrap:wrap;
+    }
+    .modal-btn{
+      border:none;
+      border-radius:12px;
+      padding:12px 14px;
+      font-weight:900;
+      cursor:pointer;
+      box-shadow: 0 12px 36px rgba(255,59,59,0.12);
+      color:#081226;
+      background: linear-gradient(90deg,var(--sage),var(--accent-red));
+    }
+    .modal-btn.secondary{
+      background: transparent;
+      color:#eaf2ea;
+      border:1px solid rgba(255,255,255,0.10);
+      box-shadow:none;
+      font-weight:800;
     }
   </style>
 </head>
@@ -421,7 +478,7 @@
           </div>
         </div>
 
-        <!-- Q10: visually identical layout, checkboxes are round and options updated -->
+        <!-- Q10 -->
         <div class="question" role="group" aria-labelledby="q10">
           <div class="q-index">10</div>
           <div class="q-body">
@@ -444,6 +501,18 @@
 
         <div id="results" class="results" hidden aria-live="polite"></div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal messaggi -->
+  <div class="modal-overlay" id="infoModal" aria-hidden="true">
+    <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle">
+      <h3 class="modal-title" id="infoModalTitle">Info</h3>
+      <p class="modal-text" id="infoModalText"></p>
+      <div class="modal-actions">
+        <button class="modal-btn secondary" id="infoModalSecondaryBtn" type="button">Torna al quiz</button>
+        <button class="modal-btn" id="infoModalPrimaryBtn" type="button">Continua</button>
+      </div>
     </div>
   </div>
 
@@ -543,7 +612,7 @@
         const map = {
           puccia:'Puccia', focaccia:'Focaccia', ciabatta:'Ciabatta', pane_toscano:'Pane toscano',
           caffe_ghiaccio_mandorla:'Caffè in ghiaccio con latte di mandorla', granita:'Granita', orzo:'Orzo freddo', limonata:'Limonata',
-          friselles:'Friselle', panzanella:'Panzanella', bruschette:'Bruschette', crostini:'Crostini',
+          friselle:'Friselle', panzanella:'Panzanella', bruschette:'Bruschette', crostini:'Crostini',
           pasticciotto:'Pasticciotto', cartellate:'Cartellate', zeppole:'Zeppole', tiramisu:'Tiramisù',
           pizzica:'Pizzica', tarantella:'Tarantella', samba:'Samba', valzer:'Valzer',
           primitivo:'Primitivo', chianti:'Chianti', barolo:'Barolo', negroamaro:'Negroamaro', prosecco:'Prosecco',
@@ -561,14 +630,14 @@
         for(let i=1;i<=10;i++){
           const optionsContainer = form.querySelector(`[aria-labelledby="q${i}"].options`);
           if(!optionsContainer) continue;
-          
+
           const options = Array.from(optionsContainer.children);
           // Fisher-Yates shuffle
           for(let j=options.length-1;j>0;j--){
             const k = Math.floor(Math.random() * (j+1));
             [options[j], options[k]] = [options[k], options[j]];
           }
-          
+
           // Reappend in shuffled order
           options.forEach(opt => optionsContainer.appendChild(opt));
         }
@@ -578,6 +647,60 @@
       shuffleOptions();
 
       resolvePuccioApiBase().catch(function () {});
+
+      async function getParticipationState(email){
+        const base = await resolvePuccioApiBase();
+        const r = await fetch(base + '/api/participation-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return null;
+        return j;
+      }
+
+      function showInfoModal(opts){
+        const overlay = document.getElementById('infoModal');
+        const titleEl = document.getElementById('infoModalTitle');
+        const textEl = document.getElementById('infoModalText');
+        const primaryBtn = document.getElementById('infoModalPrimaryBtn');
+        const secondaryBtn = document.getElementById('infoModalSecondaryBtn');
+
+        if(!overlay || !titleEl || !textEl || !primaryBtn || !secondaryBtn){
+          alert((opts && opts.message) ? opts.message : 'Hai già partecipato.');
+          return;
+        }
+
+        titleEl.textContent = (opts && opts.title) ? opts.title : 'Info';
+        textEl.textContent = (opts && opts.message) ? opts.message : '';
+        primaryBtn.textContent = (opts && opts.primaryLabel) ? opts.primaryLabel : 'Continua';
+        secondaryBtn.textContent = (opts && opts.secondaryLabel) ? opts.secondaryLabel : 'Torna al quiz';
+
+        function close(){
+          overlay.classList.remove('active');
+          overlay.setAttribute('aria-hidden', 'true');
+          // rimuove handler per evitare accumuli
+          primaryBtn.onclick = null;
+          secondaryBtn.onclick = null;
+          overlay.onclick = null;
+        }
+
+        primaryBtn.onclick = function(){
+          close();
+          if (opts && typeof opts.onPrimary === 'function') opts.onPrimary();
+        };
+        secondaryBtn.onclick = function(){
+          close();
+          if (opts && typeof opts.onSecondary === 'function') opts.onSecondary();
+        };
+        overlay.onclick = function(ev){
+          if(ev.target === overlay) secondaryBtn.click();
+        };
+
+        overlay.classList.add('active');
+        overlay.setAttribute('aria-hidden', 'false');
+      }
 
       form.addEventListener('submit', function(e){
         e.preventDefault();
@@ -609,38 +732,7 @@
           if(sel === correct[key]) score++;
         }
 
-        const frag = document.createDocumentFragment();
-        const title = document.createElement('div'); title.style.marginBottom='10px'; title.innerHTML = '<strong>Riepilogo risposte</strong>';
-        frag.appendChild(title);
-
-        for(let i=1;i<=9;i++){
-          const key = 'q'+i;
-          const sel = getSelectedRadio(key);
-          const isCorrect = sel === correct[key];
-          const item = document.createElement('div'); item.className='result-item';
-          const dot = document.createElement('div'); dot.className='dot';
-          dot.style.background = isCorrect ? 'linear-gradient(90deg,var(--sage),var(--accent-red))' : 'rgba(255,59,59,0.18)';
-          item.appendChild(dot);
-          const txt = document.createElement('div');
-          txt.innerHTML = `<div style="font-weight:700;color:${isCorrect? 'var(--sage)':'#ffb3b3'}">${i}. ${document.getElementById(key).textContent}</div>
-            <div style="color:var(--muted);font-size:13px;margin-top:4px">Tua risposta: <span style="color:#eaf2ff">${friendlyTextForKey(sel)}</span>
-            ${isCorrect ? '<span style="margin-left:8px;color:var(--sage);font-weight:700">✓ corretta</span>' : '<span style="margin-left:8px;color:#ffb3b3;font-weight:700">✕</span>'}
-            </div>
-            <div style="margin-top:6px;color:var(--muted);font-size:13px">Risposta corretta: <span style="color:#fff">${friendlyTextForKey(correct[key])}</span></div>`;
-          item.appendChild(txt);
-          frag.appendChild(item);
-        }
-
         const q10Selected = getCheckedCheckboxes('q10');
-        const q10Item = document.createElement('div'); q10Item.className='result-item';
-        const dot10 = document.createElement('div'); dot10.className='dot'; dot10.style.background='linear-gradient(90deg,var(--sage),var(--accent-red))';
-        q10Item.appendChild(dot10);
-        const txt10 = document.createElement('div');
-        txt10.innerHTML = `<div style="font-weight:700;color:var(--sage)">10. ${document.getElementById('q10').textContent}</div>
-          <div style="color:var(--muted);font-size:13px;margin-top:6px">Hai selezionato: <span style="color:#eaf2ff">${q10Selected.length ? q10Selected.map(friendlyTextForKey).join(', ') : 'Nessuna selezione'}</span></div>`;
-        q10Item.appendChild(txt10);
-        frag.appendChild(q10Item);
-
         const email = emailInput.value.trim();
         const eligible = (score === 9);
 
@@ -649,39 +741,86 @@
           var r;
           try {
             r = await fetch(base + '/api/quiz-finish', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: email,
-              testPassed: testPassed,
-              q10Values: q10Selected
-            })
-          });
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: email,
+                testPassed: testPassed,
+                q10Values: q10Selected
+              })
+            });
           } catch (netErr) {
             throw new Error(
-              'Server non raggiungibile (connessione rifiutata). Avvia il backend nella cartella del progetto: apri un terminale, esegui npm install poi npm start, poi ricarica questa pagina da http://127.0.0.1:3000/test.html (stessa porta del server). Se usi un\'altra porta nel file .env, imposta <meta name="puccio-api-port" content="LA_TUA_PORTA"> nel head.'
+              'Server non raggiungibile (connessione rifiutata). Avvia il backend nella cartella del progetto: esegui npm install poi npm start, poi ricarica questa pagina da http://127.0.0.1:3000/test.html.'
             );
           }
+
           const j = await r.json().catch(function(){ return {}; });
+
+          // FIX: 409 non è “connessione non riuscita”, significa “già partecipato”
           if(r.status === 409){
-            throw new Error(j.error || 'Hai già completato il quiz con questa email.');
+            return { already: true, message: (j && j.error) ? String(j.error) : 'Hai già completato il quiz con questa email.' };
           }
+
           if(!r.ok) {
             var detail = j.error || ('HTTP ' + r.status);
             if (r.status === 405) {
-              detail += ' — La POST non è gestita da questo host (spesso Live Server / http-server sulla stessa porta delle pagine). Avvia anche npm start e apri il quiz dalla porta del backend, oppure lascia che la pagina su 5500/5173/… punti automaticamente alla porta 3000.';
+              detail += ' — La POST non è gestita da questo host. Avvia anche npm start e apri il quiz dalla porta del backend.';
             }
             throw new Error(detail);
           }
+
+          return { ok: true };
+        }
+
+        async function handleAlreadyPlayed(){
+          // Se l'utente ha già partecipato, lo portiamo allo stato giusto (ruota/perso).
+          // Così non vede più il messaggio “Connessione al server non riuscita”.
+          try {
+            const state = await getParticipationState(email);
+            if (state && state.exists) {
+              localStorage.setItem('puccioQuiz_email', email);
+              localStorage.setItem('puccioQuiz_q10', JSON.stringify(q10Selected));
+              const goTo = state.testPassed ? 'ruota.html' : 'perso.html';
+              const msg = state.testPassed
+                ? (state.wheelDone
+                    ? "Hai già partecipato e hai già girato la ruota. Controlla la tua email per il token."
+                    : "Hai già partecipato e hai superato il quiz: puoi andare direttamente alla ruota.")
+                : "Hai già partecipato con questa email. Per regolamento non puoi ripetere il quiz online.";
+
+              showInfoModal({
+                title: 'Hai già partecipato',
+                message: msg,
+                primaryLabel: state.testPassed ? 'Vai alla ruota' : 'OK',
+                secondaryLabel: 'Torna al quiz',
+                onPrimary: function(){ window.location.href = goTo; },
+                onSecondary: function(){ window.scrollTo({ top: 0, behavior: 'smooth' }); }
+              });
+              return true;
+            }
+          } catch(_) {}
+          showInfoModal({
+            title: 'Hai già partecipato',
+            message: 'Hai già completato il quiz con questa email.',
+            primaryLabel: 'OK',
+            secondaryLabel: 'Torna al quiz',
+            onPrimary: function(){},
+            onSecondary: function(){ window.scrollTo({ top: 0, behavior: 'smooth' }); }
+          });
+          return true;
         }
 
         if(eligible){
           localStorage.setItem('puccioQuiz_email', email);
           localStorage.setItem('puccioQuiz_q10', JSON.stringify(q10Selected));
-          postQuizFinish(true).then(function(){
+          postQuizFinish(true).then(async function(resp){
+            if(resp && resp.already){
+              await handleAlreadyPlayed();
+              return;
+            }
             window.location.href = 'ruota.html';
           }).catch(function(err){
-            alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err) + '. Avvia il backend (npm install se manca cors, poi npm start) e apri il quiz da http://127.0.0.1:3000/test.html (non aprire solo il file da Esplora risorse se il server non è raggiungibile).');
+            alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err));
           });
         } else {
           const missedList = [];
@@ -700,10 +839,14 @@
           localStorage.setItem('puccioQuiz_email', email);
           localStorage.setItem('puccioQuiz_missedList', JSON.stringify(missedList));
           localStorage.setItem('puccioQuiz_q10', JSON.stringify(q10Selected));
-          postQuizFinish(false).then(function(){
+          postQuizFinish(false).then(async function(resp){
+            if(resp && resp.already){
+              await handleAlreadyPlayed();
+              return;
+            }
             window.location.href = 'perso.html';
           }).catch(function(err){
-            alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err) + '. Avvia il backend (npm install, poi npm start) e apri il quiz da http://127.0.0.1:3000/test.html.');
+            alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err));
           });
         }
       });
