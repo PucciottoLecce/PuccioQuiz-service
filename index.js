@@ -190,7 +190,7 @@ function createStore() {
           .maybeSingle();
         if (error) throw error;
         if (!data) return null;
-        // Compat: nel DB non c'è wheel_done, lo deriviamo dalla presenza del token
+        // Deriviamo wheel_done dalla presenza del token
         return {
           ...data,
           wheel_done: !!data.token,
