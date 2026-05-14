@@ -164,6 +164,14 @@ function okJson(res, payload) {
 }
 
 function supabaseFriendlyError(err) {
+  // Path non valido: quasi sempre SUPABASE_URL include /rest/v1 oppure non è il "Project URL"
+  if (err && err.code === "PGRST125") {
+    return (
+      "Supabase: URL non valido (PGRST125). Verifica che SUPABASE_URL sia ESATTAMENTE il \"Project URL\" " +
+      "(tipo https://xxxx.supabase.co) e NON includa /rest/v1, /auth/v1 o altri path."
+    );
+  }
+
   // Errore tipico quando la tabella non esiste o la cache non è aggiornata
   if (
     err &&
@@ -180,6 +188,12 @@ function supabaseFriendlyError(err) {
   ) {
     return "Supabase: lo schema 'public' non è esposto alle API. In Supabase vai su Project Settings → API → 'Exposed schemas' e aggiungi 'public', salva e attendi 1-2 minuti.";
   }
+
+  // Fallback: se è un errore PostgREST, mostriamo il messaggio (non contiene segreti)
+  if (err && typeof err.code === "string" && err.code.startsWith("PGRST") && typeof err.message === "string") {
+    return `Supabase: ${err.code} — ${err.message}`;
+  }
+
   return null;
 }
 
@@ -228,6 +242,23 @@ function createStore() {
     });
     // Allineato allo schema: public.quiz_entries
     const TABLE = "quiz_entries";
+
+    // Sanity check non bloccante (utile nei log Render se Supabase è configurato male)
+    (async () => {
+      try {
+        const { error } = await supabase.from(TABLE).select("id").limit(1);
+        if (error) {
+          console.error("[puccioquiz] Supabase sanity check failed", {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+          });
+        }
+      } catch (e) {
+        console.error("[puccioquiz] Supabase sanity check threw", e);
+      }
+    })();
 
     return {
       mode: "supabase",
