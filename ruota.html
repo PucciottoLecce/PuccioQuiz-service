@@ -319,6 +319,8 @@
                 window.__PUCCIO_RESOLVED_API_BASE__ = "http://127.0.0.1:" + alt;
                 return window.__PUCCIO_RESOLVED_API_BASE__;
             }
+            // Default to empty string for same-origin requests (e.g., on Render)
+            window.__PUCCIO_RESOLVED_API_BASE__ = "";
             return "";
         }
 
