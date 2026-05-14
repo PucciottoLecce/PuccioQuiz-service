@@ -1,6 +1,9 @@
 /* PuccioQuiz backend (Express)
-   - Serve le pagine statiche (test.html, ruota.html, perso.html, GDPR.html)
-   - Espone API usate dal frontend sotto /api/*
+   MODIFICA: salva l'email IN CHIARO nel DB (colonna email_plain).
+
+   Nota sicurezza/GDPR:
+   - Con questa modifica le email diventano visibili in Supabase.
+   - Assicurati di proteggere l'accesso al DB e limitare i permessi.
 */
 
 const path = require("path");
@@ -18,6 +21,7 @@ const PRIZE_VALIDITY_DAYS = Number(process.env.PRIZE_VALIDITY_DAYS || 90);
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim();
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
+// Non più obbligatoria per salvare le email in chiaro (tenuta solo per compatibilità/uso futuro).
 const EMAIL_ENCRYPTION_KEY_HEX = (process.env.EMAIL_ENCRYPTION_KEY || "").trim();
 const EMAIL_FINGERPRINT_PEPPER = (process.env.EMAIL_FINGERPRINT_PEPPER || "").trim();
 
@@ -28,10 +32,9 @@ function missingEnvVars() {
   const required = [];
   const email = [];
 
+  // In modalità supabase serve almeno il pepper (per fingerprint univoco)
   if (store?.mode === "supabase") {
     if (!EMAIL_FINGERPRINT_PEPPER) required.push("EMAIL_FINGERPRINT_PEPPER");
-    if (!EMAIL_ENCRYPTION_KEY_HEX) required.push("EMAIL_ENCRYPTION_KEY");
-    // NOTA: SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY sono già impliciti dal mode=supabase
   }
 
   // Necessari solo per invio token via email
@@ -68,6 +71,7 @@ function emailFingerprint(email) {
     .digest("hex");
 }
 
+// (Lasciata per compatibilità) - non usata con email_plain
 function encryptEmail(email) {
   requireEnv("EMAIL_ENCRYPTION_KEY", EMAIL_ENCRYPTION_KEY_HEX);
   const key = Buffer.from(EMAIL_ENCRYPTION_KEY_HEX, "hex");
@@ -189,7 +193,6 @@ function supabaseFriendlyError(err) {
     return "Supabase: lo schema 'public' non è esposto alle API. In Supabase vai su Project Settings → API → 'Exposed schemas' e aggiungi 'public', salva e attendi 1-2 minuti.";
   }
 
-  // Fallback: se è un errore PostgREST, mostriamo il messaggio (non contiene segreti)
   if (err && typeof err.code === "string" && err.code.startsWith("PGRST") && typeof err.message === "string") {
     return `Supabase: ${err.code} — ${err.message}`;
   }
@@ -205,8 +208,9 @@ function configFriendlyError(err) {
     return `Configurazione server incompleta: manca la variabile d'ambiente ${key}.`;
   }
 
+  // Manteniamo la segnalazione, nel caso tu usi ancora encryptEmail altrove.
   if (msg.includes("EMAIL_ENCRYPTION_KEY deve essere 32 bytes")) {
-    return "EMAIL_ENCRYPTION_KEY non valida: deve essere lunga 64 caratteri esadecimali (32 bytes). Rigenerala e aggiornala su Render.";
+    return "EMAIL_ENCRYPTION_KEY non valida: deve essere lunga 64 caratteri esadecimali (32 bytes).";
   }
 
   // Errori tipici quando si usa per sbaglio la ANON key invece della SERVICE ROLE
@@ -229,21 +233,15 @@ function createStore() {
   const canUseSupabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY;
 
   if (canUseSupabase) {
-    // Non blocchiamo l'avvio, ma logghiamo: queste variabili sono necessarie per usare davvero Supabase.
     if (!EMAIL_FINGERPRINT_PEPPER) {
       console.warn("[puccioquiz] Config incompleta: manca EMAIL_FINGERPRINT_PEPPER (necessaria per /api/*).");
-    }
-    if (!EMAIL_ENCRYPTION_KEY_HEX) {
-      console.warn("[puccioquiz] Config incompleta: manca EMAIL_ENCRYPTION_KEY (necessaria per cifrare email su Supabase).");
     }
 
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
       auth: { persistSession: false },
     });
-    // Allineato allo schema: public.quiz_entries
     const TABLE = "quiz_entries";
 
-    // Sanity check non bloccante (utile nei log Render se Supabase è configurato male)
     (async () => {
       try {
         const { error } = await supabase.from(TABLE).select("id").limit(1);
@@ -345,35 +343,30 @@ app.post("/api/quiz-finish", async (req, res) => {
     const { email, testPassed, q10Values } = req.body || {};
     if (!isValidEmail(email)) return res.status(400).json({ error: "Email non valida." });
 
-    // Se manca la config sicurezza, fermiamo (per evitare di salvare email in chiaro “per sbaglio”)
+    // Ora richiediamo SOLO il pepper (niente cifratura).
     if (store.mode === "supabase") {
-      requireEnv("EMAIL_ENCRYPTION_KEY", EMAIL_ENCRYPTION_KEY_HEX);
       requireEnv("EMAIL_FINGERPRINT_PEPPER", EMAIL_FINGERPRINT_PEPPER);
     }
 
-    // In modalità memory (dev senza Supabase) non richiediamo pepper: usiamo direttamente l'email normalizzata.
     const fp = store.mode === "supabase" ? emailFingerprint(email) : normalizeEmail(email);
     const existing = await store.getByFingerprint(fp);
     if (existing) return res.status(409).json({ error: "Hai già completato il quiz con questa email." });
 
-    const enc =
-      store.mode === "supabase" ? encryptEmail(email) : { email_enc: null, email_iv: null, email_tag: null };
     const createdAt = new Date().toISOString();
 
-    // Allineamento schema "quiz_entries":
-    // - email_enc, email_iv, email_tag: colonne separate (non JSON)
-    // - test_passed: boolean
-    // - q10_values: jsonb
-    // - ip_address: opzionale
     await store.insertParticipation({
       email_fingerprint: fp,
-      email_enc: enc.email_enc,
-      email_iv: enc.email_iv,
-      email_tag: enc.email_tag,
+      // NUOVO: email in chiaro (per vederla nel DB)
+      email_plain: normalizeEmail(email),
+      // Non usiamo più queste colonne (le lasciamo a NULL)
+      email_enc: null,
+      email_iv: null,
+      email_tag: null,
       test_passed: testPassed,
       q10_values: Array.isArray(q10Values) ? q10Values : [],
       ip_address: req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : req.ip,
       created_at: createdAt,
+      wheel_done: false,
     });
 
     okJson(res, { ok: true });
@@ -481,3 +474,4 @@ app.listen(PORT, () => {
     console.log("[puccioquiz] Nota: Supabase non configurato. I dati NON saranno persistenti.");
   }
 });
+
