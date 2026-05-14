@@ -3,7 +3,7 @@
 
 create extension if not exists pgcrypto;
 
-create table if not exists public.participations (
+create table if not exists public.quiz_entries (
   id uuid primary key default gen_random_uuid(),
   created_at timestamptz not null default now(),
 
@@ -18,19 +18,22 @@ create table if not exists public.participations (
   test_passed boolean not null default false,
   q10_values jsonb not null default '[]'::jsonb,
 
+  -- IP address opzionale per logging
+  ip_address text,
+
   wheel_done boolean not null default false,
   prize_name text,
   token text,
   prize_valid_until timestamptz
 );
 
-create index if not exists participations_email_fingerprint_idx
-  on public.participations (email_fingerprint);
+create index if not exists quiz_entries_email_fingerprint_idx
+  on public.quiz_entries (email_fingerprint);
 
-create index if not exists participations_wheel_done_idx
-  on public.participations (wheel_done);
+create index if not exists quiz_entries_wheel_done_idx
+  on public.quiz_entries (wheel_done);
 
 -- Sicurezza: abilita RLS e NON creare policy pubbliche.
 -- Il backend usa la SERVICE ROLE KEY (bypassa RLS), mentre il browser non deve mai avere accesso.
-alter table public.participations enable row level security;
+alter table public.quiz_entries enable row level security;
 

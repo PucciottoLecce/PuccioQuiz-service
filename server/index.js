@@ -175,7 +175,7 @@ function createStore() {
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
       auth: { persistSession: false },
     });
-    // Allineato allo schema dell'utente: public.quiz_entries
+    // Allineato allo schema: public.quiz_entries
     const TABLE = "quiz_entries";
 
     return {
@@ -184,17 +184,13 @@ function createStore() {
         const { data, error } = await supabase
           .from(TABLE)
           .select(
-            "id,email_fingerprint,test_passed,prize_name,token,prize_valid_until,created_at"
+            "id,email_fingerprint,test_passed,wheel_done,prize_name,token,prize_valid_until,created_at"
           )
           .eq("email_fingerprint", fp)
           .maybeSingle();
         if (error) throw error;
         if (!data) return null;
-        // Compat: nel DB non c'è wheel_done, lo deriviamo dalla presenza del token
-        return {
-          ...data,
-          wheel_done: !!data.token,
-        };
+        return data;
       },
       async insertParticipation(p) {
         const { error } = await supabase.from(TABLE).insert(p);
@@ -203,13 +199,13 @@ function createStore() {
       async setSpinResult(fp, update) {
         const { data, error } = await supabase
           .from(TABLE)
-          .update(update)
+          .update({ ...update, wheel_done: true })
           .eq("email_fingerprint", fp)
-          .select("id,email_fingerprint,test_passed,prize_name,token,prize_valid_until")
+          .select("id,email_fingerprint,test_passed,wheel_done,prize_name,token,prize_valid_until")
           .maybeSingle();
         if (error) throw error;
         if (!data) return null;
-        return { ...data, wheel_done: !!data.token };
+        return data;
       },
     };
   }
@@ -278,18 +274,19 @@ app.post("/api/quiz-finish", async (req, res) => {
     const createdAt = new Date().toISOString();
 
     // Allineamento schema "quiz_entries":
-    // - email_encrypted: string (mettiamo un JSON con enc/iv/tag)
-    // - test_passed: 0/1 (smallint)
+    // - email_enc, email_iv, email_tag: colonne separate (non JSON)
+    // - test_passed: boolean
     // - q10_values: jsonb
-    // - ip_address opzionale
+    // - ip_address: opzionale
     await store.insertParticipation({
       email_fingerprint: fp,
-      email_encrypted: JSON.stringify(enc),
-      test_passed: testPassed ? 1 : 0,
+      email_enc: enc.email_enc,
+      email_iv: enc.email_iv,
+      email_tag: enc.email_tag,
+      test_passed: testPassed,
       q10_values: Array.isArray(q10Values) ? q10Values : [],
       ip_address: req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : req.ip,
       created_at: createdAt,
-      updated_at: createdAt,
     });
 
     okJson(res, { ok: true });
@@ -340,7 +337,6 @@ app.post("/api/spin-result", async (req, res) => {
       prize_name: safePrize,
       token: token,
       prize_valid_until: until,
-      updated_at: new Date().toISOString(),
     });
 
     if (!updated) return res.status(500).json({ error: "Impossibile salvare il risultato." });
