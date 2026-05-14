@@ -732,6 +732,12 @@
           if(sel === correct[key]) score++;
         }
 
+        const answers = {};
+        for (let i = 1; i <= 9; i++) {
+          const key = 'q' + i;
+          answers[key] = getSelectedRadio(key);
+        }
+
         const q10Selected = getCheckedCheckboxes('q10');
         const email = emailInput.value.trim();
         const eligible = (score === 9);
@@ -745,6 +751,9 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 email: email,
+                // sicurezza: il server ricalcola testPassed dalle risposte
+                answers: answers,
+                // legacy (server può ignorare)
                 testPassed: testPassed,
                 q10Values: q10Selected
               })
@@ -770,7 +779,12 @@
             throw new Error(detail);
           }
 
-          return { ok: true };
+          // Nuovo backend: ritorna già qui l'informazione "alreadyParticipated"
+          if (j && j.alreadyParticipated) {
+            return { already: true, message: (j && j.message) ? String(j.message) : 'Hai già completato il quiz con questa email.' };
+          }
+
+          return { ok: true, testPassed: (j && typeof j.testPassed === 'boolean') ? j.testPassed : testPassed };
         }
 
         async function handleAlreadyPlayed(){
@@ -818,7 +832,8 @@
               await handleAlreadyPlayed();
               return;
             }
-            window.location.href = 'ruota.html';
+            const passed = resp && typeof resp.testPassed === 'boolean' ? resp.testPassed : true;
+            window.location.href = passed ? 'ruota.html' : 'perso.html';
           }).catch(function(err){
             alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err));
           });
@@ -844,7 +859,8 @@
               await handleAlreadyPlayed();
               return;
             }
-            window.location.href = 'perso.html';
+            const passed = resp && typeof resp.testPassed === 'boolean' ? resp.testPassed : false;
+            window.location.href = passed ? 'ruota.html' : 'perso.html';
           }).catch(function(err){
             alert('Connessione al server non riuscita: ' + (err && err.message ? err.message : err));
           });

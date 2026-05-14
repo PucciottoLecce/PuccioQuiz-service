@@ -1,9 +1,10 @@
-/* PuccioQuiz backend (Express)
-   MODIFICA: salva l'email IN CHIARO nel DB (colonna email_plain).
-
-   Nota sicurezza/GDPR:
-   - Con questa modifica le email diventano visibili in Supabase.
-   - Assicurati di proteggere l'accesso al DB e limitare i permessi.
+/* PuccioQuiz backend (Express + Supabase + Resend)
+   HARDENING 2026-05:
+   - Rate limiting (in-memory) per IP + per email per ridurre abuso/enumeration
+   - Non fidarsi di testPassed dal client: calcolo lato server (richiede answers dal frontend)
+   - Risposta "già partecipato" user-friendly (senza errore finto di connessione)
+   - trust proxy per Render (x-forwarded-for)
+   - Header di sicurezza di base (senza dipendenze extra)
 */
 
 const path = require("path");
@@ -21,28 +22,19 @@ const PRIZE_VALIDITY_DAYS = Number(process.env.PRIZE_VALIDITY_DAYS || 90);
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim();
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
-// Non più obbligatoria per salvare le email in chiaro (tenuta solo per compatibilità/uso futuro).
-const EMAIL_ENCRYPTION_KEY_HEX = (process.env.EMAIL_ENCRYPTION_KEY || "").trim();
 const EMAIL_FINGERPRINT_PEPPER = (process.env.EMAIL_FINGERPRINT_PEPPER || "").trim();
 
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || "").trim();
 const FROM_EMAIL = (process.env.FROM_EMAIL || "").trim();
 
-function missingEnvVars() {
-  const required = [];
-  const email = [];
+// Se vuoi supportare vecchi client che mandano solo testPassed (sconsigliato), imposta a "true".
+const ALLOW_LEGACY_TESTPASSED = String(process.env.ALLOW_LEGACY_TESTPASSED || "").trim().toLowerCase() === "true";
 
-  // In modalità supabase serve almeno il pepper (per fingerprint univoco)
-  if (store?.mode === "supabase") {
-    if (!EMAIL_FINGERPRINT_PEPPER) required.push("EMAIL_FINGERPRINT_PEPPER");
-  }
-
-  // Necessari solo per invio token via email
-  if (!RESEND_API_KEY) email.push("RESEND_API_KEY");
-  if (!FROM_EMAIL) email.push("FROM_EMAIL");
-
-  return { required, email };
-}
+// Rate limit (valori conservativi, modificabili via env)
+const RL_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 10 * 60 * 1000); // 10 min
+const RL_MAX_PER_IP = Number(process.env.RATE_LIMIT_MAX_PER_IP || 120); // 120 req/10min per IP
+const RL_MAX_QUIZ_FINISH_PER_EMAIL = Number(process.env.RATE_LIMIT_MAX_QUIZ_FINISH_PER_EMAIL || 6); // 6/10min per email
+const RL_MAX_SPIN_PER_EMAIL = Number(process.env.RATE_LIMIT_MAX_SPIN_PER_EMAIL || 6); // 6/10min per email
 
 function normalizeEmail(email) {
   return String(email || "").trim().toLowerCase();
@@ -58,39 +50,20 @@ function escapeHtml(s) {
 }
 
 function requireEnv(name, value) {
-  if (!value) {
-    throw new Error(`Missing env var: ${name}`);
-  }
+  if (!value) throw new Error(`Missing env var: ${name}`);
+}
+
+function isValidEmail(email) {
+  const e = normalizeEmail(email);
+  return e.length >= 5 && e.length <= 254 && e.includes("@");
 }
 
 function emailFingerprint(email) {
   requireEnv("EMAIL_FINGERPRINT_PEPPER", EMAIL_FINGERPRINT_PEPPER);
-  return crypto
-    .createHmac("sha256", EMAIL_FINGERPRINT_PEPPER)
-    .update(normalizeEmail(email))
-    .digest("hex");
-}
-
-// (Lasciata per compatibilità) - non usata con email_plain
-function encryptEmail(email) {
-  requireEnv("EMAIL_ENCRYPTION_KEY", EMAIL_ENCRYPTION_KEY_HEX);
-  const key = Buffer.from(EMAIL_ENCRYPTION_KEY_HEX, "hex");
-  if (key.length !== 32) throw new Error("EMAIL_ENCRYPTION_KEY deve essere 32 bytes (64 hex).");
-
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const plaintext = Buffer.from(normalizeEmail(email), "utf8");
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return {
-    email_enc: ciphertext.toString("base64"),
-    email_iv: iv.toString("base64"),
-    email_tag: tag.toString("base64"),
-  };
+  return crypto.createHmac("sha256", EMAIL_FINGERPRINT_PEPPER).update(normalizeEmail(email)).digest("hex");
 }
 
 function makeToken() {
-  // 8 char alfanumerico (maiuscolo) - facile da comunicare
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // evita 0/O/1/I
   const bytes = crypto.randomBytes(8);
   let out = "";
@@ -104,9 +77,68 @@ function validUntilIso(days) {
   return d.toISOString();
 }
 
+function okJson(res, payload) {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(payload);
+}
+
+function getClientIp(req) {
+  // con trust proxy impostato, Express usa X-Forwarded-For per req.ip
+  const ip = (req.ip || "").trim();
+  if (ip) return ip;
+  const xf = (req.headers["x-forwarded-for"] || "").toString().split(",")[0].trim();
+  return xf || "unknown";
+}
+
+function supabaseFriendlyError(err) {
+  if (err && err.code === "PGRST125") {
+    return (
+      "Supabase: URL non valido (PGRST125). Verifica che SUPABASE_URL sia ESATTAMENTE il \"Project URL\" " +
+      "(tipo https://xxxx.supabase.co) e NON includa /rest/v1, /auth/v1 o altri path."
+    );
+  }
+
+  if (
+    err &&
+    (err.code === "PGRST205" ||
+      (typeof err.message === "string" && err.message.includes("schema cache") && err.message.includes("quiz_entries")))
+  ) {
+    return "Supabase non è pronto: tabella public.quiz_entries non trovata. Esegui lo schema SQL nel Supabase SQL Editor e riprova (potrebbe volerci 1-2 minuti per aggiornare la cache).";
+  }
+
+  if (
+    err &&
+    (err.code === "PGRST106" ||
+      (typeof err.hint === "string" && err.hint.includes("Only the following schemas are exposed")))
+  ) {
+    return "Supabase: lo schema 'public' non è esposto alle API. In Supabase vai su Project Settings → API → 'Exposed schemas' e aggiungi 'public', salva e attendi 1-2 minuti.";
+  }
+
+  if (err && typeof err.code === "string" && err.code.startsWith("PGRST") && typeof err.message === "string") {
+    return `Supabase: ${err.code} — ${err.message}`;
+  }
+
+  return null;
+}
+
+function configFriendlyError(err) {
+  const msg = err && typeof err.message === "string" ? err.message : "";
+  if (msg.startsWith("Missing env var: ")) {
+    const key = msg.replace("Missing env var: ", "").trim();
+    return `Configurazione server incompleta: manca la variabile d'ambiente ${key}.`;
+  }
+
+  if (/Invalid API key|Invalid JWT|JWT|Unauthorized/i.test(msg) || /row level security/i.test(msg)) {
+    return (
+      "Supabase: credenziali non valide o insufficienti. Assicurati di usare SUPABASE_SERVICE_ROLE_KEY (chiave service_role) " +
+      "e che SUPABASE_URL sia corretto."
+    );
+  }
+  return null;
+}
+
 async function sendWinnerEmail({ to, prizeName, token, prizeValidUntil }) {
   if (!RESEND_API_KEY || !FROM_EMAIL) {
-    // Se non configurato, consideriamo l'invio "saltato" (ma NON esponiamo token al client).
     throw new Error("Resend non configurato: imposta RESEND_API_KEY e FROM_EMAIL nel .env");
   }
 
@@ -156,79 +188,76 @@ async function sendWinnerEmail({ to, prizeName, token, prizeValidUntil }) {
   }
 }
 
-function isValidEmail(email) {
-  // Validazione leggera (lato server): il browser fa già check HTML5
-  const e = normalizeEmail(email);
-  return e.length >= 5 && e.length <= 254 && e.includes("@");
+// ---- Rate limiting (in-memory) ----
+// Nota: in un ambiente con più istanze, questo è best-effort.
+const rlIp = new Map(); // ip -> { count, resetAt }
+const rlEmailQuiz = new Map(); // email -> { count, resetAt }
+const rlEmailSpin = new Map(); // email -> { count, resetAt }
+
+function rlCheck(map, key, max, now) {
+  if (!key) return { ok: true };
+  const cur = map.get(key);
+  if (!cur || cur.resetAt <= now) {
+    map.set(key, { count: 1, resetAt: now + RL_WINDOW_MS });
+    return { ok: true };
+  }
+  cur.count++;
+  if (cur.count > max) return { ok: false, retryAfterMs: cur.resetAt - now };
+  return { ok: true };
 }
 
-function okJson(res, payload) {
-  res.setHeader("Cache-Control", "no-store");
-  res.json(payload);
+function rateLimitMiddleware(req, res, next) {
+  const now = Date.now();
+  const ip = getClientIp(req);
+  const ipHit = rlCheck(rlIp, ip, RL_MAX_PER_IP, now);
+  if (!ipHit.ok) {
+    res.setHeader("Retry-After", String(Math.ceil(ipHit.retryAfterMs / 1000)));
+    return res.status(429).json({ error: "Troppe richieste. Riprova tra poco." });
+  }
+  return next();
 }
 
-function supabaseFriendlyError(err) {
-  // Path non valido: quasi sempre SUPABASE_URL include /rest/v1 oppure non è il "Project URL"
-  if (err && err.code === "PGRST125") {
-    return (
-      "Supabase: URL non valido (PGRST125). Verifica che SUPABASE_URL sia ESATTAMENTE il \"Project URL\" " +
-      "(tipo https://xxxx.supabase.co) e NON includa /rest/v1, /auth/v1 o altri path."
-    );
-  }
-
-  // Errore tipico quando la tabella non esiste o la cache non è aggiornata
-  if (
-    err &&
-    (err.code === "PGRST205" ||
-      (typeof err.message === "string" && err.message.includes("schema cache") && err.message.includes("quiz_entries")))
-  ) {
-    return "Supabase non è pronto: tabella public.quiz_entries non trovata. Esegui lo schema SQL nel Supabase SQL Editor e riprova (potrebbe volerci 1-2 minuti per aggiornare la cache).";
-  }
-  // Errore tipico quando lo schema public non è esposto da PostgREST
-  if (
-    err &&
-    (err.code === "PGRST106" ||
-      (typeof err.hint === "string" && err.hint.includes("Only the following schemas are exposed")))
-  ) {
-    return "Supabase: lo schema 'public' non è esposto alle API. In Supabase vai su Project Settings → API → 'Exposed schemas' e aggiungi 'public', salva e attendi 1-2 minuti.";
-  }
-
-  if (err && typeof err.code === "string" && err.code.startsWith("PGRST") && typeof err.message === "string") {
-    return `Supabase: ${err.code} — ${err.message}`;
-  }
-
-  return null;
+function rateLimitEmail(map, max) {
+  return function (req, res, next) {
+    const now = Date.now();
+    const email = req.body && req.body.email ? normalizeEmail(req.body.email) : "";
+    const hit = rlCheck(map, email, max, now);
+    if (!hit.ok) {
+      res.setHeader("Retry-After", String(Math.ceil(hit.retryAfterMs / 1000)));
+      return res.status(429).json({ error: "Troppe richieste per questa email. Riprova tra poco." });
+    }
+    return next();
+  };
 }
 
-function configFriendlyError(err) {
-  const msg = err && typeof err.message === "string" ? err.message : "";
+// ---- Quiz validation (server-side) ----
+const QUIZ_CORRECT = {
+  q1: "puccia",
+  q2: "caffe_ghiaccio_mandorla",
+  q3: "friselle",
+  q4: "pasticciotto",
+  q5: "pizzica",
+  q6: "negroamaro",
+  q7: "pezzetti",
+  q8: "ricotta_fote",
+  q9: "olio_evo",
+};
 
-  if (msg.startsWith("Missing env var: ")) {
-    const key = msg.replace("Missing env var: ", "").trim();
-    return `Configurazione server incompleta: manca la variabile d'ambiente ${key}.`;
+function computeTestPassedFromAnswers(answers) {
+  if (!answers || typeof answers !== "object") return null;
+  for (let i = 1; i <= 9; i++) {
+    const k = "q" + i;
+    if (typeof answers[k] !== "string" || !answers[k]) return null;
   }
-
-  // Manteniamo la segnalazione, nel caso tu usi ancora encryptEmail altrove.
-  if (msg.includes("EMAIL_ENCRYPTION_KEY deve essere 32 bytes")) {
-    return "EMAIL_ENCRYPTION_KEY non valida: deve essere lunga 64 caratteri esadecimali (32 bytes).";
+  let score = 0;
+  for (let i = 1; i <= 9; i++) {
+    const k = "q" + i;
+    if (String(answers[k]) === String(QUIZ_CORRECT[k])) score++;
   }
-
-  // Errori tipici quando si usa per sbaglio la ANON key invece della SERVICE ROLE
-  if (
-    /Invalid API key|Invalid JWT|JWT|Unauthorized/i.test(msg) ||
-    /permission denied|row level security|violates row-level security/i.test(msg)
-  ) {
-    return (
-      "Supabase: credenziali non valide o insufficienti. Assicurati di usare SUPABASE_SERVICE_ROLE_KEY (chiave service_role) " +
-      "e che SUPABASE_URL sia corretto."
-    );
-  }
-
-  return null;
+  return score === 9;
 }
 
-// ---- Storage adapter (Supabase se configurato, altrimenti memoria per dev) ----
-
+// ---- Storage adapter ----
 function createStore() {
   const canUseSupabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY;
 
@@ -258,6 +287,28 @@ function createStore() {
       }
     })();
 
+    async function insertWithFallback(payload) {
+      // Proviamo a salvare email_plain (richiesta), ma se la colonna non esiste (schema vecchio) non blocchiamo tutto.
+      const { error } = await supabase.from(TABLE).insert(payload);
+      if (!error) return;
+
+      const msg = (error && (error.message || "")) + "";
+      const mentionsEmailPlain =
+        msg.toLowerCase().includes("email_plain") && (msg.toLowerCase().includes("does not exist") || msg.toLowerCase().includes("unknown"));
+
+      if (mentionsEmailPlain) {
+        const copy = { ...payload };
+        delete copy.email_plain;
+        const { error: error2 } = await supabase.from(TABLE).insert(copy);
+        if (!error2) {
+          console.warn("[puccioquiz] Nota: colonna email_plain mancante su Supabase. Inserimento completato senza email_plain.");
+          return;
+        }
+        throw error2;
+      }
+      throw error;
+    }
+
     return {
       mode: "supabase",
       async getByFingerprint(fp) {
@@ -267,12 +318,10 @@ function createStore() {
           .eq("email_fingerprint", fp)
           .maybeSingle();
         if (error) throw error;
-        if (!data) return null;
-        return data;
+        return data || null;
       },
       async insertParticipation(p) {
-        const { error } = await supabase.from(TABLE).insert(p);
-        if (error) throw error;
+        await insertWithFallback(p);
       },
       async setSpinResult(fp, update) {
         const { data, error } = await supabase
@@ -282,13 +331,11 @@ function createStore() {
           .select("id,email_fingerprint,test_passed,wheel_done,prize_name,token,prize_valid_until")
           .maybeSingle();
         if (error) throw error;
-        if (!data) return null;
-        return data;
+        return data || null;
       },
     };
   }
 
-  // Fallback in-memory (non persistente): utile per provare l’interfaccia senza Supabase.
   const mem = new Map(); // fp -> record
   return {
     mode: "memory",
@@ -310,7 +357,7 @@ function createStore() {
     async setSpinResult(fp, update) {
       const cur = mem.get(fp);
       if (!cur) return null;
-      const next = { ...cur, ...update };
+      const next = { ...cur, ...update, wheel_done: true };
       mem.set(fp, next);
       return next;
     },
@@ -319,57 +366,115 @@ function createStore() {
 
 const store = createStore();
 
-// ---- Express app ----
+function missingEnvVars() {
+  const required = [];
+  const email = [];
 
+  if (store?.mode === "supabase") {
+    if (!EMAIL_FINGERPRINT_PEPPER) required.push("EMAIL_FINGERPRINT_PEPPER");
+  }
+
+  if (!RESEND_API_KEY) email.push("RESEND_API_KEY");
+  if (!FROM_EMAIL) email.push("FROM_EMAIL");
+
+  return { required, email };
+}
+
+// ---- Express app ----
 const app = express();
 app.disable("x-powered-by");
-app.use(cors({ origin: true }));
+app.set("trust proxy", 1);
+
+// Header di sicurezza base (senza helmet)
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
+  // CSP: permissiva perché le pagine sono inline (CSS/JS). Se vuoi, possiamo stringerla dopo.
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self' https: data:; img-src 'self' https: data:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline' https:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self';"
+  );
+  next();
+});
+
+// CORS: non protegge da attacchi server-to-server, ma evita chiamate browser cross-site.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+app.use(
+  cors({
+    origin: function (origin, cb) {
+      // origin assente = same-origin o curl/postman: lo lasciamo passare.
+      if (!origin) return cb(null, true);
+      if (ALLOWED_ORIGINS.length === 0) return cb(null, true); // default permissivo per non rompere ambienti
+      return cb(null, ALLOWED_ORIGINS.includes(origin));
+    },
+  })
+);
+
 app.use(express.json({ limit: "128kb" }));
+app.use(rateLimitMiddleware);
 
 // Serve i file statici dal root progetto
 app.use(express.static(path.join(__dirname, ".."), { extensions: ["html"] }));
 
 app.get("/api/health", (req, res) => {
-  okJson(res, {
-    ok: true,
-    service: "puccioquiz-backend",
-    mode: store.mode,
-    missingEnv: missingEnvVars(),
-  });
+  okJson(res, { ok: true, service: "puccioquiz-backend", mode: store.mode, missingEnv: missingEnvVars() });
 });
 
-app.post("/api/quiz-finish", async (req, res) => {
+app.post("/api/quiz-finish", rateLimitEmail(rlEmailQuiz, RL_MAX_QUIZ_FINISH_PER_EMAIL), async (req, res) => {
   try {
-    const { email, testPassed, q10Values } = req.body || {};
+    const { email, answers, testPassed, q10Values } = req.body || {};
     if (!isValidEmail(email)) return res.status(400).json({ error: "Email non valida." });
 
-    // Ora richiediamo SOLO il pepper (niente cifratura).
-    if (store.mode === "supabase") {
-      requireEnv("EMAIL_FINGERPRINT_PEPPER", EMAIL_FINGERPRINT_PEPPER);
+    if (store.mode === "supabase") requireEnv("EMAIL_FINGERPRINT_PEPPER", EMAIL_FINGERPRINT_PEPPER);
+
+    // Calcolo server-side: non ci fidiamo del client
+    let computed = computeTestPassedFromAnswers(answers);
+    if (computed === null) {
+      if (ALLOW_LEGACY_TESTPASSED) {
+        computed = !!testPassed;
+      } else {
+        return res.status(400).json({ error: "Richiesta non valida: mancano le risposte del quiz." });
+      }
     }
 
     const fp = store.mode === "supabase" ? emailFingerprint(email) : normalizeEmail(email);
     const existing = await store.getByFingerprint(fp);
-    if (existing) return res.status(409).json({ error: "Hai già completato il quiz con questa email." });
+    if (existing) {
+      // Risposta user-friendly (usata dal frontend per mostrare popup carino)
+      return okJson(res, {
+        ok: true,
+        alreadyParticipated: true,
+        testPassed: Number(existing.test_passed) === 1 || existing.test_passed === true,
+        wheelDone: !!existing.wheel_done,
+        prize_name: existing.prize_name || null,
+        prize_valid_until: existing.prize_valid_until || null,
+      });
+    }
 
     const createdAt = new Date().toISOString();
+    const ip = req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : getClientIp(req);
 
     await store.insertParticipation({
       email_fingerprint: fp,
-      // NUOVO: email in chiaro (per vederla nel DB)
+      // Richiesto: email in chiaro (se la colonna esiste)
       email_plain: normalizeEmail(email),
-      // Non usiamo più queste colonne (le lasciamo a NULL)
+      // Colonne legacy cifrate (se presenti nello schema): teniamole null
       email_enc: null,
       email_iv: null,
       email_tag: null,
-      test_passed: testPassed,
+      test_passed: computed,
       q10_values: Array.isArray(q10Values) ? q10Values : [],
-      ip_address: req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : req.ip,
+      ip_address: ip,
       created_at: createdAt,
       wheel_done: false,
     });
 
-    okJson(res, { ok: true });
+    okJson(res, { ok: true, alreadyParticipated: false, testPassed: computed });
   } catch (err) {
     console.error(err);
     const friendly = supabaseFriendlyError(err) || configFriendlyError(err);
@@ -377,7 +482,7 @@ app.post("/api/quiz-finish", async (req, res) => {
   }
 });
 
-app.post("/api/participation-state", async (req, res) => {
+app.post("/api/participation-state", rateLimitEmail(rlEmailQuiz, RL_MAX_QUIZ_FINISH_PER_EMAIL), async (req, res) => {
   try {
     const { email } = req.body || {};
     if (!isValidEmail(email)) return res.status(400).json({ error: "Email non valida." });
@@ -387,7 +492,7 @@ app.post("/api/participation-state", async (req, res) => {
 
     okJson(res, {
       exists: true,
-      testPassed: Number(row.test_passed) === 1,
+      testPassed: Number(row.test_passed) === 1 || row.test_passed === true,
       wheelDone: !!row.wheel_done,
       prize_name: row.prize_name || null,
       prize_valid_until: row.prize_valid_until || null,
@@ -399,26 +504,25 @@ app.post("/api/participation-state", async (req, res) => {
   }
 });
 
-app.post("/api/spin-result", async (req, res) => {
+app.post("/api/spin-result", rateLimitEmail(rlEmailSpin, RL_MAX_SPIN_PER_EMAIL), async (req, res) => {
   try {
     const { email, prizeName } = req.body || {};
     if (!isValidEmail(email)) return res.status(400).json({ error: "Email non valida." });
     const fp = store.mode === "supabase" ? emailFingerprint(email) : normalizeEmail(email);
     const row = await store.getByFingerprint(fp);
     if (!row) return res.status(404).json({ error: "Partecipazione non trovata." });
-    if (Number(row.test_passed) !== 1) return res.status(403).json({ error: "Quiz non superato." });
+    if (!(Number(row.test_passed) === 1 || row.test_passed === true)) return res.status(403).json({ error: "Quiz non superato." });
     if (row.wheel_done) return res.status(409).json({ error: "Hai già girato la ruota con questa email." });
 
+    // Nota: il premio arriva dal client (ruota). Per evitare valori strani, lo sanitizziamo.
+    // Se vuoi massima correttezza (anti-frode), possiamo far scegliere il premio al server e far ruotare la ruota di conseguenza.
     const safePrize = String(prizeName || "").slice(0, 80);
+    if (!safePrize) return res.status(400).json({ error: "Premio non valido." });
+
     const token = makeToken();
     const until = validUntilIso(PRIZE_VALIDITY_DAYS);
 
-    const updated = await store.setSpinResult(fp, {
-      prize_name: safePrize,
-      token: token,
-      prize_valid_until: until,
-    });
-
+    const updated = await store.setSpinResult(fp, { prize_name: safePrize, token, prize_valid_until: until });
     if (!updated) return res.status(500).json({ error: "Impossibile salvare il risultato." });
 
     // Invia token SOLO via email (non lo esponiamo mai al browser)
@@ -439,7 +543,7 @@ app.post("/api/spin-result", async (req, res) => {
   }
 });
 
-app.post("/api/resend-token", async (req, res) => {
+app.post("/api/resend-token", rateLimitEmail(rlEmailSpin, RL_MAX_SPIN_PER_EMAIL), async (req, res) => {
   try {
     const { email } = req.body || {};
     if (!isValidEmail(email)) return res.status(400).json({ error: "Email non valida." });
@@ -470,8 +574,6 @@ app.get("/", (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`[puccioquiz] server in ascolto su http://127.0.0.1:${PORT} (mode=${store.mode})`);
-  if (store.mode === "memory") {
-    console.log("[puccioquiz] Nota: Supabase non configurato. I dati NON saranno persistenti.");
-  }
+  if (store.mode === "memory") console.log("[puccioquiz] Nota: Supabase non configurato. I dati NON saranno persistenti.");
 });
 
