@@ -24,6 +24,23 @@ const EMAIL_FINGERPRINT_PEPPER = (process.env.EMAIL_FINGERPRINT_PEPPER || "").tr
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || "").trim();
 const FROM_EMAIL = (process.env.FROM_EMAIL || "").trim();
 
+function missingEnvVars() {
+  const required = [];
+  const email = [];
+
+  if (store?.mode === "supabase") {
+    if (!EMAIL_FINGERPRINT_PEPPER) required.push("EMAIL_FINGERPRINT_PEPPER");
+    if (!EMAIL_ENCRYPTION_KEY_HEX) required.push("EMAIL_ENCRYPTION_KEY");
+    // NOTA: SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY sono già impliciti dal mode=supabase
+  }
+
+  // Necessari solo per invio token via email
+  if (!RESEND_API_KEY) email.push("RESEND_API_KEY");
+  if (!FROM_EMAIL) email.push("FROM_EMAIL");
+
+  return { required, email };
+}
+
 function normalizeEmail(email) {
   return String(email || "").trim().toLowerCase();
 }
@@ -166,12 +183,46 @@ function supabaseFriendlyError(err) {
   return null;
 }
 
+function configFriendlyError(err) {
+  const msg = err && typeof err.message === "string" ? err.message : "";
+
+  if (msg.startsWith("Missing env var: ")) {
+    const key = msg.replace("Missing env var: ", "").trim();
+    return `Configurazione server incompleta: manca la variabile d'ambiente ${key}.`;
+  }
+
+  if (msg.includes("EMAIL_ENCRYPTION_KEY deve essere 32 bytes")) {
+    return "EMAIL_ENCRYPTION_KEY non valida: deve essere lunga 64 caratteri esadecimali (32 bytes). Rigenerala e aggiornala su Render.";
+  }
+
+  // Errori tipici quando si usa per sbaglio la ANON key invece della SERVICE ROLE
+  if (
+    /Invalid API key|Invalid JWT|JWT|Unauthorized/i.test(msg) ||
+    /permission denied|row level security|violates row-level security/i.test(msg)
+  ) {
+    return (
+      "Supabase: credenziali non valide o insufficienti. Assicurati di usare SUPABASE_SERVICE_ROLE_KEY (chiave service_role) " +
+      "e che SUPABASE_URL sia corretto."
+    );
+  }
+
+  return null;
+}
+
 // ---- Storage adapter (Supabase se configurato, altrimenti memoria per dev) ----
 
 function createStore() {
   const canUseSupabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY;
 
   if (canUseSupabase) {
+    // Non blocchiamo l'avvio, ma logghiamo: queste variabili sono necessarie per usare davvero Supabase.
+    if (!EMAIL_FINGERPRINT_PEPPER) {
+      console.warn("[puccioquiz] Config incompleta: manca EMAIL_FINGERPRINT_PEPPER (necessaria per /api/*).");
+    }
+    if (!EMAIL_ENCRYPTION_KEY_HEX) {
+      console.warn("[puccioquiz] Config incompleta: manca EMAIL_ENCRYPTION_KEY (necessaria per cifrare email su Supabase).");
+    }
+
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
       auth: { persistSession: false },
     });
@@ -250,7 +301,12 @@ app.use(express.json({ limit: "128kb" }));
 app.use(express.static(path.join(__dirname, ".."), { extensions: ["html"] }));
 
 app.get("/api/health", (req, res) => {
-  okJson(res, { ok: true, service: "puccioquiz-backend", mode: store.mode });
+  okJson(res, {
+    ok: true,
+    service: "puccioquiz-backend",
+    mode: store.mode,
+    missingEnv: missingEnvVars(),
+  });
 });
 
 app.post("/api/quiz-finish", async (req, res) => {
@@ -292,7 +348,7 @@ app.post("/api/quiz-finish", async (req, res) => {
     okJson(res, { ok: true });
   } catch (err) {
     console.error(err);
-    const friendly = supabaseFriendlyError(err);
+    const friendly = supabaseFriendlyError(err) || configFriendlyError(err);
     res.status(500).json({ error: friendly || "Errore server." });
   }
 });
@@ -314,7 +370,7 @@ app.post("/api/participation-state", async (req, res) => {
     });
   } catch (err) {
     console.error(err);
-    const friendly = supabaseFriendlyError(err);
+    const friendly = supabaseFriendlyError(err) || configFriendlyError(err);
     res.status(500).json({ error: friendly || "Errore server." });
   }
 });
@@ -354,7 +410,7 @@ app.post("/api/spin-result", async (req, res) => {
     }
   } catch (err) {
     console.error(err);
-    const friendly = supabaseFriendlyError(err);
+    const friendly = supabaseFriendlyError(err) || configFriendlyError(err);
     res.status(500).json({ error: friendly || "Errore server." });
   }
 });
@@ -378,7 +434,7 @@ app.post("/api/resend-token", async (req, res) => {
     okJson(res, { ok: true });
   } catch (err) {
     console.error(err);
-    const friendly = supabaseFriendlyError(err);
+    const friendly = supabaseFriendlyError(err) || configFriendlyError(err);
     res.status(500).json({ error: friendly || "Invio email non riuscito." });
   }
 });
@@ -394,4 +450,3 @@ app.listen(PORT, () => {
     console.log("[puccioquiz] Nota: Supabase non configurato. I dati NON saranno persistenti.");
   }
 });
-
