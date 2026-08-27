@@ -311,6 +311,11 @@ function createStore() {
 
     return {
       mode: "supabase",
+      async pingDb() {
+        // Query reale e leggera: colpisce davvero il DB per tenere vivo Supabase.
+        const { error } = await supabase.from(TABLE).select("id").limit(1);
+        if (error) throw error;
+      },
       async getByFingerprint(fp) {
         const { data, error } = await supabase
           .from(TABLE)
@@ -339,6 +344,9 @@ function createStore() {
   const mem = new Map(); // fp -> record
   return {
     mode: "memory",
+    async pingDb() {
+      // Nessun DB reale in modalità memory: niente da tenere vivo.
+    },
     async getByFingerprint(fp) {
       return mem.get(fp) || null;
     },
@@ -423,6 +431,23 @@ app.use(express.static(path.join(__dirname, ".."), { extensions: ["html"] }));
 
 app.get("/api/health", (req, res) => {
   okJson(res, { ok: true, service: "puccioquiz-backend", mode: store.mode, missingEnv: missingEnvVars() });
+});
+
+// Keep-alive DB: pubblico (nessuna auth), pensato per un cron esterno giornaliero.
+// Esegue una query reale e leggera su Supabase così il progetto Free non va in pausa
+// per inattività. Non restituisce dati riservati: solo lo stato.
+app.get("/keep-db-alive", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    await store.pingDb();
+    res.status(200).json({ ok: true, db: "alive", mode: store.mode, timestamp: new Date().toISOString() });
+  } catch (err) {
+    console.error("[puccioquiz] keep-db-alive: query DB fallita", {
+      code: err && err.code,
+      message: err && err.message,
+    });
+    res.status(500).json({ ok: false, db: "error", timestamp: new Date().toISOString() });
+  }
 });
 
 app.post("/api/quiz-finish", rateLimitEmail(rlEmailQuiz, RL_MAX_QUIZ_FINISH_PER_EMAIL), async (req, res) => {
